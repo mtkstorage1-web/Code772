@@ -11,6 +11,8 @@ import json
 import os
 import re
 import shlex
+import shutil
+import tempfile
 import sys
 import time
 from datetime import datetime
@@ -36,6 +38,59 @@ def default_emit(payload: dict[str, Any]) -> None:
 
 def _node_effort(node: dict[str, Any]) -> str:
     return str(node.get("effort") or node.get("thinking") or "").strip()
+
+
+def quota_snapshots() -> list[dict[str, Any]]:
+    home = Path.home()
+    sources = {
+        "gemini": Path(tempfile.gettempdir()) / "agent-widget-agy.json",
+        "claude": home / ".claude" / "statusline-cache.json",
+        **{agent: home / ".cache" / "agent-widget" / f"{agent}.json"
+           for agent in ("codex", "codex2", "codex3")},
+    }
+    snapshots = []
+    for agent, path in sources.items():
+        used: list[float | None] = [None, None]
+        resets: list[float | None] = [None, None]
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if agent == "claude":
+                limits = raw.get("rate_limits", {})
+                windows = [limits.get(key, {}) for key in ("five_hour", "seven_day")]
+                used = [window.get("used_percentage") for window in windows]
+                resets = [window.get("resets_at") for window in windows]
+            else:
+                data = raw.get("d", {})
+                used = [data.get("h5"), data.get("d7")]
+                resets = [data.get("h5_reset"), data.get("d7_reset")]
+                if agent == "gemini":
+                    used = [data.get("gem_h5", used[0]), data.get("gem_wk", used[1])]
+                    resets[1] = data.get("gem_wk_reset", resets[1])
+        except (OSError, ValueError, AttributeError):
+            pass
+        snapshots.append({
+            "id": agent,
+            "used": [value if type(value) in (int, float) and 0 <= value <= 100 else None for value in used],
+            "resets": [value if type(value) in (int, float) and 0 < value < 253402300800 else None for value in resets],
+        })
+    return snapshots
+
+
+def wezterm_executable() -> str:
+    installed = shutil.which("wezterm")
+    if installed:
+        return installed
+    candidates = [Path("/Applications/WezTerm.app/Contents/MacOS/wezterm")]
+    if os.name == "nt":
+        candidates = [
+            Path(os.environ[key]) / "WezTerm" / "wezterm.exe"
+            for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA") if os.environ.get(key)
+        ]
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    raise RuntimeError("WezTerm executable not found. Install WezTerm or add it to PATH.")
+
 
 
 def sessions_payload(store: SessionStore) -> list[dict[str, Any]]:
@@ -417,6 +472,7 @@ class BridgeController:
         t0 = time.monotonic()
         sid = session.id
         token = _CURRENT_SESSION_ID.set(sid)
+        turn_cfg = copy.deepcopy(self.cfg)
         session.messages.append(ChatMessage(role="user", content=prompt))
         try:
             # Group thinkers by ranked line (1 = top/main, 2..5 = sub-thinker ranks)
@@ -439,11 +495,11 @@ class BridgeController:
             async def run_node(raw: dict[str, Any], node_prompt: str, stream_prefix: str) -> tuple[str, str]:
                 nid = raw["id"]
                 try:
-                    ag = AgentId.parse(str(raw.get("agent", self.cfg.thinker.value)))
+                    ag = AgentId.parse(str(raw.get("agent", turn_cfg.thinker.value)))
                 except ValueError:
-                    ag = self.cfg.thinker
+                    ag = turn_cfg.thinker
                 stream_id = f"{stream_prefix}-{nid}"
-                role = self.cfg.roles[ag].with_overrides(
+                role = turn_cfg.roles[ag].with_overrides(
                     str(raw.get("model") or "").strip(), _node_effort(raw),
                 )
                 write = bool(raw.get("write", False))
@@ -462,7 +518,7 @@ class BridgeController:
                         effort=role.effective_effort,
                         model=role.model,
                         write=write,
-                        cwd=self.cfg.cwd,
+                        cwd=turn_cfg.cwd,
                         session_id=None,
                     ):
                         if ev.kind is EventKind.TEXT and ev.text:
@@ -600,13 +656,35 @@ class BridgeController:
             self.emit({"type": "sessions_list", "sessions": sessions_payload(self.store)})
             self._emit_for(sid, {"type": "turn_done"})
 
-    async def _run_turn(self, prompt: str, session: SessionState) -> None:
+    async def _run_turn(
+        self, prompt: str, session: SessionState, board_nodes: list[dict[str, Any]] | None = None,
+    ) -> None:
         t0 = time.monotonic()
         sid = session.id
         token = _CURRENT_SESSION_ID.set(sid)
         turn_cfg = copy.deepcopy(self.cfg)
-        turn_engine = Engine(turn_cfg, store=self.store, on_event=self.on_event)
         try:
+            thinker = next((node for node in board_nodes or [] if node.get("role") == "Thinker"), None)
+            if thinker:
+                turn_cfg.thinker = AgentId.parse(str(thinker["agent"]))
+                turn_cfg.thinker_write = thinker.get("write") is True
+                current = turn_cfg.roles[turn_cfg.thinker]
+                turn_cfg.roles[turn_cfg.thinker] = current.with_overrides(
+                    str(thinker.get("model") or ""), _node_effort(thinker),
+                )
+            workers: dict[AgentId, list[dict[str, Any]]] = {}
+            for node in board_nodes or []:
+                if node.get("role") == "Worker":
+                    workers.setdefault(AgentId.parse(str(node["agent"])), []).append(node)
+            for agent, nodes in workers.items():
+                current = turn_cfg.roles[agent]
+                # A provider shared with the Thinker uses its Thinker model in the Engine.
+                if agent != turn_cfg.thinker:
+                    current = current.with_overrides(str(nodes[0].get("model") or ""), _node_effort(nodes[0]))
+                    turn_cfg.roles[agent] = current
+                current.worker = True
+                current.write = any(node.get("write") is True for node in nodes)
+            turn_engine = Engine(turn_cfg, store=self.store, on_event=self.on_event)
             if turn_cfg.obsidian_enabled:
                 try:
                     vault, index = await asyncio.to_thread(self._memory_index, turn_cfg)
@@ -700,7 +778,8 @@ class BridgeController:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
-    async def _run_shell(self, command: str) -> None:
+    async def _run_shell(self, command: str, session_id: str = "") -> None:
+        session_id = session_id or self.session.id
         stripped = command.strip()
         if not stripped:
             return
@@ -726,7 +805,7 @@ class BridgeController:
             if target.is_dir():
                 self.cfg.cwd = target
                 self.session.cwd = str(target)
-                self.emit({
+                self._emit_for(session_id, {
                     "type": "shell_output",
                     "command": stripped,
                     "cwd": str(self.cfg.cwd),
@@ -735,7 +814,7 @@ class BridgeController:
                 })
                 self.emit_config()
             else:
-                self.emit({
+                self._emit_for(session_id, {
                     "type": "shell_output",
                     "command": stripped,
                     "cwd": str(self.cfg.cwd),
@@ -755,7 +834,7 @@ class BridgeController:
             )
             stdout, _ = await proc.communicate()
             text = stdout.decode("utf-8", errors="replace").rstrip("\r\n")
-            self.emit({
+            self._emit_for(session_id, {
                 "type": "shell_output",
                 "command": stripped,
                 "cwd": str(self.cfg.cwd),
@@ -763,7 +842,7 @@ class BridgeController:
                 "exit_code": proc.returncode or 0,
             })
         except Exception as exc:
-            self.emit({
+            self._emit_for(session_id, {
                 "type": "shell_output",
                 "command": stripped,
                 "cwd": str(self.cfg.cwd),
@@ -911,18 +990,123 @@ class BridgeController:
             self.active_turns.pop(session_id, None)
             self._emit_for(session_id, {"type": "turn_done"})
 
+    async def _wezterm(self, msg: dict[str, Any]) -> None:
+        cmd = msg["cmd"]
+        try:
+            executable = wezterm_executable()
+        except RuntimeError:
+            if cmd == "wezterm_list":
+                self.emit({"type": "wezterm_panes", "panes": []})
+                return
+            raise
+
+        async def call(*args: str, text: str | None = None) -> tuple[int, str]:
+            process = await create_subprocess(
+                executable, *args, stdin=asyncio.subprocess.PIPE if text is not None else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, **background_options(),
+            )
+            try:
+                output, _ = await asyncio.wait_for(process.communicate(text.encode("utf-8") if text is not None else None), 8)
+            except asyncio.TimeoutError:
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
+                raise RuntimeError("WezTerm CLI timed out.") from None
+            return process.returncode or 0, output.decode("utf-8", errors="replace").strip()
+
+        async def list_panes() -> list[Any]:
+            code, output = await call("cli", "list", "--format", "json")
+            return json.loads(output) if code == 0 else []
+
+        if cmd == "wezterm_list":
+            self.emit({"type": "wezterm_panes", "panes": await list_panes()})
+            return
+        if cmd in ("wezterm_focus", "wezterm_send"):
+            pane = msg.get("pane_id")
+            if type(pane) is not int or pane < 0:
+                raise ValueError("Select a WezTerm pane first.")
+            if cmd == "wezterm_focus":
+                code, output = await call("cli", "activate-pane", "--pane-id", str(pane))
+            else:
+                code, output = await call("cli", "send-text", "--no-paste", "--pane-id", str(pane),
+                                          text=str(msg.get("text", "")) + "\r")
+            if code:
+                raise RuntimeError(output or "WezTerm could not complete the request.")
+            return
+
+        cwd = str(self.cfg.cwd)
+        nodes = msg.get("nodes") or []
+        session_id = msg.get("id")
+        session = (self.open_sessions.get(session_id) or self.store.load(session_id)) if session_id else None
+        if session_id and session is None:
+            raise ValueError("WezTerm session was not found.")
+        if session:
+            if session.cwd and Path(session.cwd).is_dir():
+                cwd = session.cwd
+            agents = [str(session.thinker)]
+        else:
+            agents = [node.get("agent") for node in sorted(
+                nodes, key=lambda node: (node.get("rank", 0), node.get("x", 0)),
+            )]
+        if not agents:
+            agents = ["gemini"]
+
+        def agent_args(agent: str | None) -> list[str]:
+            if agent in ("gemini", "neon"):
+                command = ["agy"]
+            elif agent in ("claude", "opus"):
+                command = ["claude", "--continue"] if session else ["claude"]
+            elif agent in ("codex", "codex2", "codex3"):
+                command = ["codex"]
+            else:
+                return []
+            if os.name == "nt":
+                # Only fixed agent commands and account suffixes enter cmd.exe.
+                prefix = f'set "CODEX_HOME=%USERPROFILE%\\.codex-account{agent[-1]}" & ' if agent in ("codex2", "codex3") else ""
+                return ["--", os.environ.get("COMSPEC", "cmd.exe"), "/d", "/k", prefix + " ".join(command)]
+            if agent in ("codex2", "codex3"):
+                command = ["env", f"CODEX_HOME={Path.home() / ('.codex-account' + agent[-1])}", *command]
+            return ["--", *command]
+
+        code, pane = await call("cli", "spawn", "--cwd", cwd, *agent_args(agents[0]))
+        if code:
+            process = await create_subprocess(executable, "start", "--cwd", cwd, *agent_args(agents[0]),
+                                              stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                                              stderr=asyncio.subprocess.DEVNULL)
+            for _ in range(12):
+                await asyncio.sleep(.25)
+                panes = await list_panes()
+                if panes:
+                    pane = str(panes[-1]["pane_id"])
+                    break
+                if process.returncode not in (None, 0):
+                    raise RuntimeError("WezTerm could not start.")
+        for agent in agents[1:]:
+            if not pane.isdigit():
+                raise RuntimeError("WezTerm did not return a pane to split.")
+            code, pane = await call("cli", "split-pane", "--right", "--cwd", cwd, "--pane-id", pane, *agent_args(agent))
+            if code:
+                raise RuntimeError(pane or "WezTerm could not split the pane.")
+        self.emit({"type": "wezterm_panes", "panes": await list_panes()})
+
     async def handle_command(self, msg: dict[str, Any]) -> None:
         cmd = msg.get("cmd")
-        if cmd == "run_shell":
+        if cmd == "read_quota":
+            self.emit({"type": "quota", "snapshots": await asyncio.to_thread(quota_snapshots)})
+        elif cmd in ("wezterm_list", "wezterm_launch", "wezterm_send", "wezterm_focus"):
+            await self._wezterm(msg)
+        elif cmd == "run_shell":
             command = str(msg.get("command", "")).strip()
             if command:
-                asyncio.create_task(self._run_shell(command))
+                asyncio.create_task(self._run_shell(command, self.session.id))
         elif cmd == "send":
             attachments = normalize_attachments(msg.get("attachments"))
             text = compose_prompt(str(msg.get("text", "")), attachments)
-            if not text:
-                return
             sid = str(msg.get("session_id") or self.session.id).strip()
+            if not text:
+                self._emit_for(sid, {"type": "error", "text": "Add a prompt or an available local attachment."})
+                self._emit_for(sid, {"type": "turn_done"})
+                return
             target_session = self.open_sessions.get(sid) if sid and sid != self.session.id else self.session
             if target_session is None:
                 target_session = self.session
@@ -937,7 +1121,12 @@ class BridgeController:
                     self._run_multi_thinker_turn(text, target_session, thinkers)
                 )
             else:
-                self.active_turns[sid] = asyncio.create_task(self._run_turn(text, target_session))
+                board_nodes = msg.get("board_nodes")
+                if isinstance(board_nodes, list) and all(isinstance(node, dict) for node in board_nodes):
+                    turn = self._run_turn(text, target_session, board_nodes)
+                else:
+                    turn = self._run_turn(text, target_session)
+                self.active_turns[sid] = asyncio.create_task(turn)
         elif cmd == "run_board":
             sid = str(msg.get("session_id") or self.session.id).strip()
             existing = self.active_turns.get(sid)

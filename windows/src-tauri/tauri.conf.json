@@ -14,7 +14,7 @@
       { "label": "main", "title": "Code772", "width": 1360, "height": 860, "minWidth": 480, "minHeight": 500 }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self'; connect-src 'self' ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost"
     }
   },
   "bundle": {

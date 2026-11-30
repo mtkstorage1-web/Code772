@@ -1,13 +1,13 @@
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
-    env,
+    env, fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -218,13 +218,123 @@ fn stop_bridge(app: AppHandle, state: State<'_, Bridge>) -> Result<(), String> {
     Ok(())
 }
 
+fn attachment(path: &Path) -> Option<Value> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let metadata = fs::metadata(&path).ok()?;
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let kind = if metadata.is_dir() {
+        "folder"
+    } else {
+        match extension.as_str() {
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "tiff" | "bmp" | "svg" => "image",
+            "mp4" | "mov" | "m4v" | "avi" | "mkv" | "webm" => "video",
+            _ => "file",
+        }
+    };
+    Some(json!({
+        "path": path,
+        "name": path.file_name()?.to_string_lossy(),
+        "kind": kind,
+        "size": if metadata.is_dir() { 0 } else { metadata.len() },
+    }))
+}
+
+#[tauri::command]
+async fn pick_attachments(cwd: Option<PathBuf>) -> Result<Vec<Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = rfd::FileDialog::new().set_title("Attach files");
+        if let Some(directory) = cwd.filter(|path| path.is_dir()) {
+            dialog = dialog.set_directory(directory);
+        }
+        dialog
+            .pick_files()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|path| attachment(path))
+            .collect()
+    })
+    .await
+    .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn pick_workspace(cwd: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = rfd::FileDialog::new().set_title("Choose Workspace");
+        if let Some(directory) = cwd.filter(|path| path.is_dir()) {
+            dialog = dialog.set_directory(directory);
+        }
+        dialog.pick_folder()
+    })
+    .await
+    .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn describe_attachments(paths: Vec<PathBuf>) -> Vec<Value> {
+    paths.iter().filter_map(|path| attachment(path)).collect()
+}
+
+#[tauri::command]
+fn stage_attachment(request: tauri::ipc::Request<'_>) -> Result<Value, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Attachment data must be binary.".into());
+    };
+    let header = |key| {
+        request
+            .headers()
+            .get(key)
+            .and_then(|value| value.to_str().ok())
+    };
+    let name = header("x-attachment-name").unwrap_or("attachment");
+    let kind = header("x-attachment-kind").unwrap_or("file");
+    if bytes.len() > 50 * 1024 * 1024 {
+        return Err(
+            "Pasted attachments must be 50 MB or smaller. Use Attach files for larger files."
+                .into(),
+        );
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| err.to_string())?
+        .as_nanos();
+    let directory =
+        env::temp_dir().join(format!("code772-attachment-{}-{stamp}", std::process::id()));
+    fs::create_dir(&directory).map_err(|err| err.to_string())?;
+    let safe_name: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ' ') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .take(180)
+        .collect();
+    // Prefix the basename to avoid reserved Windows device names and relative path segments.
+    let path = directory.join(format!("paste-{safe_name}"));
+    fs::write(&path, bytes).map_err(|err| err.to_string())?;
+    Ok(json!({ "path": path, "name": name, "kind": kind, "size": bytes.len() }))
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(Bridge::default())
         .invoke_handler(tauri::generate_handler![
             start_bridge,
             send_bridge_command,
-            stop_bridge
+            stop_bridge,
+            pick_attachments,
+            pick_workspace,
+            describe_attachments,
+            stage_attachment
         ])
         .build(tauri::generate_context!())
         .expect("could not initialize Code772")

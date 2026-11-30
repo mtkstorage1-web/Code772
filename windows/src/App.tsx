@@ -1,412 +1,227 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { useEffect, useReducer, useRef, useState, type FormEvent } from "react";
-import mark from "../src-tauri/icons/128x128.png";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { AlertTriangle, X } from "lucide-react";
+import { useCallback, useEffect, useReducer, useState } from "react";
+import { Dock, SessionBar } from "./components/Chrome";
+import { Composer, Transcript } from "./components/Chat";
+import { Meter, Roster } from "./components/Agents";
+import { Board } from "./components/Board";
+import { Obsidian, Plugins, Sessions, Tasks, TerminalHub } from "./components/Workspace";
+import { emptyTab, initial, reduce } from "./state";
+import type { Attachment, BoardNode, BridgeEvent, Payload, View } from "./types";
 
-const modes = ["auto", "solo", "loop"] as const;
-type Mode = (typeof modes)[number];
-type Session = { id: string; title: string; preview: string; thinker: string; turns: number };
-type Agent = {
-  id: string; name: string; display: string; model: string; effort: string; worker: boolean;
-  write: boolean; specialization: string; models: { id: string; efforts: string[] }[];
-};
-type Message = { role: string; text: string; agent?: string; stream_id?: string; streaming?: boolean };
-type Activity = { label: string; text: string };
-type Hit = { path: string; title: string; heading: string; preview: string };
-type Catalog = {
-  cwd: string; session_id: string; mode: Mode; thinker: string; thinker_write: boolean;
-  obsidian_enabled: boolean; sessions: Session[]; agents: Agent[];
-};
-type Scoped = { session_id?: string };
-type BridgeEvent = Scoped & (
-  | ({ type: "ready" | "config_updated" } & Catalog)
-  | { type: "sessions_list"; sessions: Session[] }
-  | { type: "session_loaded"; session_id: string; messages: Message[] }
-  | { type: "cleared"; session_id: string }
-  | { type: "message_start"; stream_id: string; agent: string }
-  | { type: "chunk"; stream_id: string; text: string }
-  | { type: "message_end"; stream_id: string }
-  | { type: "thinking" }
-  | { type: "tool" | "tool_result"; text: string; tool?: string }
-  | { type: "phase" | "status" | "error"; text: string }
-  | { type: "task"; id: string; agent: string; status: string; error: string }
-  | { type: "plan"; tasks: { id: string }[] }
-  | { type: "turn_done" }
-  | { type: "vault_results"; query: string; results: Hit[]; error?: string }
-);
-type State = {
-  connection: "Connecting" | "Connected" | "Offline";
-  catalog?: Catalog;
-  sessions: Session[];
-  sessionId?: string;
-  messages: Message[];
-  activity: Activity[];
-  phase: string;
-  error: string;
-  busy: boolean;
-  switching: boolean;
-  vault?: Extract<BridgeEvent, { type: "vault_results" }>;
-};
-type Action = BridgeEvent
-  | { type: "connect" }
-  | { type: "offline"; message: string }
-  | { type: "switch" }
-  | { type: "prompt"; text: string }
-  | { type: "send_failed"; text: string }
-  | { type: "command_failed"; text: string };
-
-const initial: State = {
-  connection: "Connecting", sessions: [], messages: [], activity: [], phase: "",
-  error: "", busy: false, switching: false,
-};
-const addActivity = (state: State, label: string, text: string) =>
-  [...state.activity.slice(-79), { label, text }];
-
-function reduce(state: State, action: Action): State {
-  if ("session_id" in action && action.session_id && action.session_id !== state.sessionId
-      && !["ready", "config_updated", "session_loaded", "cleared"].includes(action.type)) {
-    return state;
-  }
-  switch (action.type) {
-    case "connect":
-      return { ...state, connection: "Connecting", error: "" };
-    case "offline":
-      return { ...state, connection: "Offline", error: action.message, phase: "", busy: false, switching: false,
-        messages: state.messages.map((message) => ({ ...message, streaming: false })) };
-    case "ready":
-      return { ...initial, connection: "Connected", catalog: action,
-        sessions: action.sessions, sessionId: action.session_id };
-    case "config_updated":
-      return { ...state, catalog: action, sessions: action.sessions,
-        vault: action.obsidian_enabled ? state.vault : undefined };
-    case "sessions_list":
-      return { ...state, sessions: action.sessions };
-    case "switch":
-      return { ...state, switching: true, error: "" };
-    case "session_loaded":
-    case "cleared":
-      return { ...state, sessionId: action.session_id,
-        messages: action.type === "session_loaded" ? action.messages : [],
-        switching: false, busy: false, activity: [], phase: "", error: "" };
-    case "prompt":
-      return { ...state, busy: true, error: "", phase: "Starting turn", activity: [],
-        messages: [...state.messages, { role: "user", text: action.text }] };
-    case "send_failed":
-      return { ...state, busy: false, phase: "", error: action.text, messages: state.messages.slice(0, -1) };
-    case "command_failed":
-    case "error":
-      return { ...state, error: action.text, switching: false };
-    case "message_start":
-      return { ...state, messages: [...state.messages, {
-        role: "assistant", text: "", agent: action.agent, stream_id: action.stream_id, streaming: true,
-      }] };
-    case "chunk":
-    case "message_end":
-      return { ...state, messages: state.messages.map((message) => message.stream_id === action.stream_id
-        ? action.type === "chunk" ? { ...message, text: message.text + action.text } : { ...message, streaming: false }
-        : message) };
-    case "thinking":
-      return { ...state, phase: "Thinking" };
-    case "phase":
-      return { ...state, phase: action.text };
-    case "status":
-      return { ...state, activity: addActivity(state, "Status", action.text) };
-    case "tool":
-    case "tool_result":
-      return { ...state, activity: addActivity(state, action.type === "tool" ? action.tool || "Tool" : "Result", action.text) };
-    case "plan":
-      return { ...state, activity: addActivity(state, "Plan", action.tasks.map((task) => task.id).join(", ")) };
-    case "task":
-      return { ...state, activity: addActivity(state, action.agent, `${action.id} · ${action.status}${action.error ? ` · ${action.error}` : ""}`) };
-    case "turn_done":
-      return { ...state, busy: false, phase: "", messages: state.messages.map((message) =>
-        message.streaming ? { ...message, streaming: false } : message) };
-    case "vault_results":
-      return { ...state, vault: action };
-  }
-}
-
-type Payload = { cmd: string; [key: string]: string | boolean | undefined };
-const send = (payload: Payload) => invoke<void>("send_bridge_command", { payload });
+const transmit = (payload: Payload) => invoke<void>("send_bridge_command", { payload });
+const blank = emptyTab("");
 
 export default function App() {
   const [state, dispatch] = useReducer(reduce, initial);
-  const [draft, setDraft] = useState("");
-  const [query, setQuery] = useState("");
-  const [searched, setSearched] = useState("");
-  const [searchPending, setSearchPending] = useState(false);
-  const [cancelling, setCancelling] = useState(false);
-  const transcript = useRef<HTMLDivElement>(null);
-  const followTail = useRef(true);
-  const canSend = state.connection === "Connected" && !state.switching;
+  const [view, open] = useState<View>("chat");
+  const [showNodes, setShowNodes] = useState(false);
+  const active = state.tabs.find(tab => tab.id === state.active) ?? blank;
   const catalog = state.catalog;
-  const thinker = catalog?.agents.find((agent) => agent.id === catalog.thinker);
-  const efforts = thinker ? [...new Set([
-    ...(thinker.models.find((model) => model.id === thinker.model)?.efforts ?? []),
-    ...(thinker.effort ? [thinker.effort] : []),
-  ])] : [];
-  const current = state.sessions.find((session) => session.id === state.sessionId);
+  const connected = state.connection === "Connected" && !state.switching;
+  const shown = showNodes && view === "chat" ? "workflow" : view;
+
+  const error = useCallback((text: string) => dispatch({ type: "command_failed", text }), []);
+  const command = useCallback(async (payload: Payload) => {
+    try {
+      await transmit(payload);
+      return true;
+    } catch (failure) {
+      error(String(failure));
+      return false;
+    }
+  }, [error]);
 
   useEffect(() => {
     const listeners: UnlistenFn[] = [];
     let disposed = false;
-    function keep(unlisten: UnlistenFn) {
-      if (disposed) unlisten();
-      else listeners.push(unlisten);
-    }
-
+    const keep = (unlisten: UnlistenFn) => disposed ? unlisten() : listeners.push(unlisten);
     async function connect() {
       try {
         keep(await listen<BridgeEvent>("bridge-event", ({ payload }) => dispatch(payload)));
         keep(await listen<{ message: string; detail: string; stopped?: boolean }>("bridge-exit", ({ payload }) => {
-          if (!payload.stopped) dispatch({ type: "offline", message: [payload.message, payload.detail].filter(Boolean).join("\n") });
+          if (!payload.stopped) dispatch({ type: "offline", text: [payload.message, payload.detail].filter(Boolean).join("\n") });
+        }));
+        keep(await getCurrentWebview().onDragDropEvent(({ payload }) => {
+          if (payload.type === "drop" && document.querySelector(".chat-workspace:not([hidden])")) {
+            window.dispatchEvent(new CustomEvent("code772-attachment-drop", { detail: payload.paths }));
+          }
         }));
         if (!disposed) await invoke("start_bridge");
-      } catch (error) {
-        if (!disposed) dispatch({ type: "offline", message: String(error) });
+      } catch (failure) {
+        if (!disposed) dispatch({ type: "offline", text: String(failure) });
       }
     }
-
     void connect();
-    return () => {
-      disposed = true;
-      listeners.forEach((unlisten) => unlisten());
-    };
+    return () => { disposed = true; listeners.forEach(unlisten => unlisten()); };
   }, []);
 
-  useEffect(() => {
-    if (state.connection === "Connected") void command({ cmd: "list_sessions" });
-  }, [state.connection]);
+  useEffect(() => { localStorage.setItem("code772.plugins", JSON.stringify(state.plugins)); }, [state.plugins]);
 
   useEffect(() => {
-    followTail.current = true;
-  }, [state.sessionId]);
-
-  useEffect(() => {
-    if (transcript.current && followTail.current) transcript.current.scrollTop = transcript.current.scrollHeight;
-  }, [state.messages, state.activity, state.phase, state.sessionId]);
-
-  useEffect(() => {
-    if (!state.busy) setCancelling(false);
-  }, [state.busy]);
-
-  useEffect(() => {
-    if (state.vault?.query === searched || !catalog?.obsidian_enabled || state.connection !== "Connected") {
-      setSearchPending(false);
+    if (state.connection !== "Connected") return;
+    if (view === "meter") {
+      void command({ cmd: "read_quota" });
+      const timer = window.setInterval(() => void command({ cmd: "read_quota" }), 30_000);
+      return () => window.clearInterval(timer);
     }
-  }, [catalog?.obsidian_enabled, searched, state.connection, state.vault]);
-
-  async function command(payload: Payload) {
-    try {
-      await send(payload);
-      return true;
-    } catch (error) {
-      dispatch({ type: "command_failed", text: String(error) });
-      return false;
-    }
-  }
+    if (view === "terminal") void command({ cmd: "wezterm_list" });
+    if (view === "sessions") void command({ cmd: "list_sessions" });
+  }, [command, state.connection, view]);
 
   async function restart() {
     dispatch({ type: "connect" });
     try {
       await invoke("stop_bridge");
       await invoke("start_bridge");
-    } catch (error) {
-      dispatch({ type: "offline", message: String(error) });
+    } catch (failure) {
+      dispatch({ type: "offline", text: String(failure) });
     }
   }
 
-  async function submitPrompt(event: FormEvent) {
-    event.preventDefault();
-    const text = draft.trim();
-    if (!text || !canSend || state.busy || !state.sessionId) return;
-    followTail.current = true;
-    dispatch({ type: "prompt", text });
-    setDraft("");
-    try {
-      await send({ cmd: "send", session_id: state.sessionId, text });
-    } catch (error) {
-      dispatch({ type: "send_failed", text: String(error) });
-      setDraft((value) => value || text);
-    }
+  function navigate(next: View) {
+    setShowNodes(false);
+    open(next);
   }
 
-  async function search(event: FormEvent) {
-    event.preventDefault();
-    const text = query.trim();
-    if (!text || !canSend || !catalog?.obsidian_enabled || searchPending) return;
-    setSearched(text);
-    setSearchPending(true);
-    if (!await command({ cmd: "search_vault", query: text })) setSearchPending(false);
-  }
-
-  function switchSession(id?: string) {
+  const toggleNodes = () => setShowNodes(value => !value);
+  const switchSession = useCallback(async (id?: string) => {
+    if (!connected) return false;
+    if (id && id === state.active) return true;
     dispatch({ type: "switch" });
-    void command(id ? { cmd: "load_session", id } : { cmd: "new_session" });
+    return command(id ? { cmd: "load_session", id, keep_running: true } : { cmd: "new_session", keep_running: true });
+  }, [command, connected, state.active]);
+  const create = useCallback(() => {
+    setShowNodes(false);
+    open("chat");
+    void switchSession();
+  }, [switchSession]);
+
+  useEffect(() => {
+    const shortcut = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === "t") {
+        event.preventDefault(); create();
+      }
+    };
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, [create]);
+
+  function closeTab(id: string) {
+    const tab = state.tabs.find(tab => tab.id === id);
+    if (!connected || !tab || state.tabs.length < 2) return;
+    if (tab.busy && !window.confirm("Close this tab and cancel its running turn?")) return;
+    void (async () => {
+      if (tab.busy && !await command({ cmd: "cancel", session_id: id })) return;
+      if (id === state.active) {
+        if (!await switchSession(state.tabs.find(tab => tab.id !== id)?.id)) return;
+      }
+      dispatch({ type: "close_tab", id });
+    })();
   }
 
-  async function cancel() {
-    setCancelling(true);
-    if (!await command({ cmd: "cancel", session_id: state.sessionId })) setCancelling(false);
+  async function prompt(payload: Payload, text: string, attachments: Attachment[], shell = false) {
+    dispatch({ type: "prompt", id: active.id, message: { role: shell ? "shell_cmd" : "user", text, attachments }, busy: !shell });
+    try {
+      await transmit({ ...payload, session_id: active.id });
+      return true;
+    } catch (failure) {
+      dispatch({ type: "prompt_failed", id: active.id, text: String(failure) });
+      return false;
+    }
   }
 
-  const hits = state.vault?.query === searched ? state.vault : undefined;
+  function send(text: string, attachments: Attachment[], terminal: boolean) {
+    if (!connected || active.busy) return Promise.resolve(false);
+    if (!attachments.length && (terminal || text.startsWith("!"))) {
+      const shellCommand = text.replace(/^!\s*/, "");
+      if (shellCommand === "clear") {
+        dispatch({ type: "clear_chat", id: active.id });
+        return Promise.resolve(true);
+      }
+      if (!shellCommand) return Promise.resolve(false);
+      return prompt({ cmd: "run_shell", command: shellCommand }, "$ " + shellCommand, [], true);
+    }
+    const thinkers = active.nodes.filter(node => node.role === "Thinker").sort((a, b) => a.rank - b.rank || a.x - b.x);
+    return prompt({ cmd: "send", text,
+      attachments: attachments.map(({ path, name, size, kind }) => ({ path, name, size, kind })),
+      thinkers: thinkers.length ? thinkers : undefined,
+      board_nodes: active.nodes.length ? active.nodes : undefined,
+    }, text, attachments);
+  }
 
-  return (
-    <div className="cockpit">
-      <header className="topbar">
-        <div className="brand"><img src={mark} alt="" width="32" height="32" />Code772</div>
-        <span className="workspace" title={catalog?.cwd}>{catalog?.cwd || "Workspace unavailable"}</span>
-        <div className="modes" role="group" aria-label="Orchestration mode">
-          {modes.map((mode) => <button key={mode} disabled={!canSend}
-            aria-pressed={catalog?.mode === mode} onClick={() => void command({ cmd: "set_mode", mode })}>{mode}</button>)}
-        </div>
-        <div className="connection">
-          <span className="connection-text" data-state={state.connection} role="status">{state.connection}</span>
-          <button disabled={state.connection === "Connecting"} onClick={() => void restart()}>Restart bridge</button>
-        </div>
-      </header>
+  function changeNodes(nodes: BoardNode[]) {
+    dispatch({ type: "nodes", id: active.id, nodes });
+    void command({ cmd: "save_board_nodes", session_id: active.id, nodes });
+  }
 
-      <main className="layout">
-        <aside className="sidebar sessions-pane" aria-label="Sessions and memory">
-          <section>
-            <div className="section-head">
-              <h2>Sessions</h2>
-              <button className="new-session" disabled={!canSend || state.busy} onClick={() => switchSession()}>+ New session</button>
-            </div>
-            <ul className="sessions">
-              {state.sessions.map((session) => <li key={session.id}>
-                <button className="session" aria-current={session.id === state.sessionId ? "true" : undefined}
-                  disabled={!canSend || state.busy} onClick={() => { if (session.id !== state.sessionId) switchSession(session.id); }}>
-                  <strong>{session.title || "Untitled session"}</strong>
-                  <span>{session.preview || `${session.turns} ${session.turns === 1 ? "turn" : "turns"}`}</span>
-                </button>
-              </li>)}
-            </ul>
-            {!state.sessions.length && <p className="muted">No saved sessions</p>}
-          </section>
-          <section className="memory">
-            <div className="section-head">
-              <h2>Obsidian memory</h2>
-              <label className="switch">
-                <input type="checkbox" role="switch" aria-label="Obsidian memory" checked={catalog?.obsidian_enabled ?? false}
-                  disabled={!canSend} onChange={(event) => {
-                    setSearched("");
-                    void command({ cmd: "set_obsidian", enabled: event.target.checked });
-                  }} />
-                <span />
-              </label>
-            </div>
-            {catalog?.obsidian_enabled && <>
-              <form className="search" onSubmit={(event) => void search(event)}>
-                <input aria-label="Search vault" placeholder="Search vault" value={query}
-                  onChange={(event) => setQuery(event.target.value)} />
-                <button disabled={!canSend || !query.trim() || searchPending}>Search</button>
-              </form>
-              <div className="vault-results" aria-live="polite">
-                {searchPending ? <p className="muted">Searching…</p> : hits && (
-                  hits.error ? <p className="error">{hits.error}</p> : hits.results.length
-                    ? <ul>{hits.results.map((hit, index) => <li key={`${hit.path}-${index}`}>
-                        <strong>{hit.title}{hit.heading && hit.heading !== hit.title ? ` · ${hit.heading}` : ""}</strong>
-                        <small title={hit.path}>{hit.path}</small>
-                        <p>{hit.preview}</p>
-                      </li>)}</ul>
-                    : <p className="muted">No matching notes</p>
-                )}
-              </div>
-            </>}
-          </section>
-        </aside>
+  const agentCommand = useCallback(async (payload: Payload) => {
+    const ok = await command(payload);
+    if (!ok || !active.nodes.length) return ok;
+    const thinker = active.nodes.find(node => node.role === "Thinker");
+    let nodes: BoardNode[] | undefined;
+    if (payload.cmd === "set_thinker" && thinker) {
+      const agent = catalog?.agents.find(agent => agent.id === payload.agent);
+      nodes = active.nodes.map(node => node.id === thinker.id ? { ...node,
+        ...(agent ? { agent: agent.id, model: agent.model, thinking: agent.effort } : {}),
+        write: typeof payload.write === "boolean" ? payload.write : node.write,
+      } : node);
+    }
+    if (payload.cmd === "set_model" || payload.cmd === "set_effort") {
+      nodes = active.nodes.map(node => node.agent !== payload.agent ? node : { ...node,
+        ...(typeof payload.model === "string" ? { model: payload.model } : {}),
+        ...(typeof payload.effort === "string" ? { thinking: payload.effort } : {}),
+      });
+    }
+    if (nodes) {
+      dispatch({ type: "nodes", id: active.id, nodes });
+      await command({ cmd: "save_board_nodes", session_id: active.id, nodes });
+    }
+    return ok;
+  }, [active, catalog, command]);
 
-        <section className="conversation" aria-label="Conversation">
-          <div className="conversation-head">
-            <h1>{current?.title || "New session"}</h1>
-            {state.phase && <span role="status" className="phase">{state.phase}</span>}
-          </div>
-          <div className="transcript" ref={transcript} onScroll={(event) => {
-            const element = event.currentTarget;
-            followTail.current = element.scrollHeight - element.scrollTop - element.clientHeight < 72;
-          }}>
-            {!state.messages.length && <div className="empty">
-              <img src={mark} alt="" width="48" height="48" />
-              <p>{state.connection === "Connected" ? "Send a message to start the session." : state.connection === "Connecting"
-                ? "Connecting to the Python bridge…" : "Restart the bridge to reconnect."}</p>
-            </div>}
-            {state.messages.map((message, index) => <article className="message" data-role={message.role} key={index}>
-              <h3>{message.role === "user" ? "You" : catalog?.agents.find((agent) => agent.id === message.agent)?.name
-                || message.agent || message.role}</h3>
-              <div className="message-text">{message.text}{message.streaming && <span className="cursor" aria-label="Streaming" />}</div>
-            </article>)}
-            {state.activity.length > 0 && <details className="activity">
-              <summary>Activity · {state.activity.at(-1)?.label}</summary>
-              <ul>{state.activity.map((item, index) => <li key={index}><strong>{item.label}</strong><div>{item.text}</div></li>)}</ul>
-            </details>}
-          </div>
-          <form className="composer" onSubmit={(event) => void submitPrompt(event)}>
-            {state.error && <div className="error" role="alert">{state.error}</div>}
-            <textarea aria-label="Message" placeholder="Message the team…" value={draft} rows={3}
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                  event.preventDefault();
-                  event.currentTarget.form?.requestSubmit();
-                }
-              }} />
-            <div className="composer-bar">
-              <span className="muted">Enter to send · Shift+Enter for a new line</span>
-              {state.busy
-                ? <button type="button" disabled={!canSend || cancelling} onClick={() => void cancel()}>{cancelling ? "Cancelling…" : "Cancel turn"}</button>
-                : <button className="primary" disabled={!canSend || !draft.trim()}>Send <span aria-hidden="true">↑</span></button>}
-            </div>
-          </form>
+  const cancel = () => command({ cmd: "cancel", session_id: active.id });
+  const launch = () => void command({ cmd: "wezterm_launch", nodes: active.nodes });
+  const run = () => {
+    const previous = active.messages.slice().reverse().find(message => message.role === "user" && !message.text.startsWith("▶"))?.text;
+    const tasks = active.nodes.map(node => ({
+      ...node, prompt: [node.prompt.trim(), (node.notes ?? []).filter(note => note.trim()).join(" | ")].filter(Boolean).join("\n")
+        || (node.role === "Thinker" ? previous : "") || `Execute as ${node.role}`,
+    }));
+    void prompt({ cmd: "run_board", tasks }, `▶ Run Orchestration (${tasks.length} nodes)`, []);
+  };
+  const titles = Object.fromEntries(state.sessions.map(session => [session.id, session.title]));
+
+  return <div className="cockpit">
+    <main className="workspace">
+      <Dock view={shown} open={navigate} busy={state.tabs.some(tab => tab.busy)} hasTasks={active.tasks.length > 0} create={create} disabled={!connected} />
+      <div className="workspace-content">
+        <section className="chat-workspace" hidden={view !== "chat" || showNodes}>
+          <Transcript key={active.id} tab={active} catalog={catalog} connected={connected} open={navigate} showNodes={toggleNodes} launch={launch} />
+          {state.tabs.map(tab => <div className="composer-slot" hidden={tab.id !== active.id} key={tab.id}>
+            <Composer tab={tab} active={tab.id === active.id} catalog={catalog} connected={connected && tab.id === active.id} command={agentCommand} send={send}
+              cancel={cancel} open={navigate} showNodes={toggleNodes} launch={launch} error={error} />
+          </div>)}
         </section>
-
-        <aside className="sidebar roster" aria-label="Agent roster">
-          <h2>Agent roster</h2>
-          <section className="thinker">
-            <div className="section-head"><h3>Thinker</h3>
-              <button className="access" aria-label="Thinker write access" aria-pressed={catalog?.thinker_write ?? false}
-                disabled={!canSend} onClick={() => void command({ cmd: "set_thinker", write: !catalog?.thinker_write })}>
-                {catalog?.thinker_write ? "RW" : "RO"}
-              </button>
-            </div>
-            <select aria-label="Thinker agent" value={catalog?.thinker || ""} disabled={!canSend}
-              onChange={(event) => void command({ cmd: "set_thinker", agent: event.target.value })}>
-              {!catalog && <option value="">Unavailable</option>}
-              {catalog?.agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-            </select>
-            {thinker && <p className="muted model">{thinker.display}</p>}
-            <label className="effort">Effort
-              <select value={thinker?.effort || ""} disabled={!canSend || !efforts.length}
-                onChange={(event) => void command({ cmd: "set_effort", agent: thinker?.id, effort: event.target.value })}>
-                {!thinker?.effort && <option value="">Default</option>}
-                {efforts.map((effort) => <option key={effort}>{effort}</option>)}
-              </select>
-            </label>
-          </section>
-          <section className="workers">
-            <h3>Workers</h3>
-            {catalog?.agents.map((agent) => <article className="worker" key={agent.id}>
-              <div className="section-head">
-                <strong>{agent.name}</strong>
-                <label className="switch">
-                  <input type="checkbox" role="switch" aria-label={`Enable ${agent.name} worker`}
-                    disabled={!canSend} checked={agent.worker} onChange={(event) =>
-                      void command({ cmd: "set_worker", agent: agent.id, enabled: event.target.checked })} />
-                  <span />
-                </label>
-              </div>
-              <div className="worker-meta">
-                <span title={agent.display}>{agent.display}</span>
-                <button className="access" aria-label={`${agent.name} worker write access`} aria-pressed={agent.write}
-                  disabled={!canSend} onClick={() => void command({ cmd: "set_worker", agent: agent.id, write: !agent.write })}>
-                  {agent.write ? "RW" : "RO"}
-                </button>
-              </div>
-            </article>)}
-          </section>
-        </aside>
-      </main>
-    </div>
-  );
+        {shown === "workflow" && <Board key={active.id} catalog={catalog} nodes={active.nodes} change={changeNodes} run={run} disabled={!connected} busy={active.busy} close={showNodes ? toggleNodes : undefined} />}
+        {view === "roster" && <Roster catalog={catalog} command={agentCommand} />}
+        {view === "meter" && <Meter catalog={catalog} snapshots={state.quota} command={agentCommand} />}
+        {view === "sessions" && <Sessions sessions={state.sessions} tab={active} cwd={catalog?.cwd} create={create} command={command}
+          open={id => { void switchSession(id).then(ok => { if (ok) navigate("chat"); }); }} />}
+        {view === "tasks" && <Tasks tab={active} background={state.tabs.find(tab => tab.id !== active.id && tab.busy)}
+          open={id => void switchSession(id)} cancel={() => void cancel()} />}
+        {view === "terminal" && <TerminalHub cwd={catalog?.cwd} panes={state.panes} sessions={state.sessions} command={command} />}
+        {view === "plugins" && <Plugins items={state.plugins} command={command} update={plugins => dispatch({ type: "plugins", plugins })} />}
+        {view === "obsidian" && <Obsidian catalog={catalog} vault={state.vault} command={command} />}
+      </div>
+      {state.error && <div className="error-banner glass row" role="alert"><AlertTriangle size={16} className="accent-love" />
+        <span title={state.error}>{state.error}</span>
+        {state.connection === "Offline" && <button className="pill" onClick={() => void restart()}>Reconnect</button>}
+        <button className="icon" aria-label="Dismiss error" onClick={() => dispatch({ type: "dismiss" })}><X size={12} /></button>
+      </div>}
+    </main>
+    <SessionBar tabs={state.tabs} active={state.active} titles={titles} disabled={!connected} open={id => void switchSession(id)} close={closeTab} create={create} />
+  </div>;
 }
