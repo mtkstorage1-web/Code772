@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "code772"
+version = "0.1.0"
+description = "WezTerm Multi-AI Agent Cockpit (Gemini 4 Neon, Claude Opus 5.5, Codex GPT 6.2-sol) with Least-Token Obsidian Memory"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "textual==8.2.8",
+    "rich>=13.9.0",
+    "pyyaml>=6.0.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[project.scripts]
+code772 = "code772.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"code772.ui" = ["theme.tcss"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

@@ -1,0 +1,714 @@
+/* code772 — WezTerm glass (wezterm.lua) + Rosé Pine Moon accents
+   The Screen is ansi_default and the app runs with ansi_color=True, so every
+   transparent surface emits SGR 49 and WezTerm's own translucent, 35px-blurred
+   -45° gradient (#111218 → #1a1c26 → #232635 → #151720) shows straight through.
+
+   glass:  chrome #1c1c1e · pill #232326 (fg #98989d) · hover #2c2c2f (fg #e5e5ea)
+           active #323236 (fg #f2f2f7 bold) · hairline #323236 idle / #48484e hover+focus
+   accent: gemini #9ccfd8 · claude #c4a7e7 · codex #f6c177 · obsidian #3e8fb0 · rose #eb6f92 */
+
+Screen {
+    background: ansi_default;
+    color: #f2f2f7;
+    layers: base overlay;
+}
+
+* {
+    scrollbar-background: ansi_default;
+    scrollbar-background-hover: ansi_default;
+    scrollbar-background-active: ansi_default;
+    scrollbar-color: #323236;
+    scrollbar-color-hover: #48484e;
+    scrollbar-color-active: #98989d;
+    scrollbar-corner-color: ansi_default;
+}
+
+Tooltip {
+    background: #1c1c1e;
+    color: #e5e5ea;
+    border: round #323236;
+    padding: 0 1;
+}
+
+/* Compact one-row glass pills. Under ansi_color, Textual's `Button:ansi` rules put
+   `!important` tall/blank borders on :disabled and .-active buttons, which would turn a
+   height-1 pill into a clipped, empty 2-row box (e.g. Cancel idle, Roster mid-turn). */
+Roster Button, Composer Button, ObsidianPanel Button,
+Roster Button:disabled, Composer Button:disabled, ObsidianPanel Button:disabled,
+Roster Button.-active, Composer Button.-active, ObsidianPanel Button.-active {
+    border: none !important;
+    height: 1;
+}
+
+Roster Button:disabled, Composer Button:disabled, ObsidianPanel Button:disabled {
+    background: #232326 !important;
+    color: #98989d;
+    text-style: dim;
+}
+
+/* ---------------------------------------------------------------- top-right workflow button */
+#top-corner-bar {
+    dock: top;
+    height: 1;
+    width: 100%;
+    background: transparent;
+    align-horizontal: right;
+    padding: 0 1;
+}
+
+#btn-workflow-canvas {
+    min-width: 12;
+    height: 1;
+    border: none !important;
+    background: #232326;
+    color: #9ccfd8;
+    text-style: bold;
+    padding: 0 1;
+}
+
+#btn-workflow-canvas:hover,
+#btn-workflow-canvas:focus {
+    background: #323236;
+    color: #f2f2f7;
+}
+
+#btn-workflow-canvas.active {
+    background: #3e8fb0;
+    color: #f2f2f7;
+}
+
+#body, #center, #chat-row {
+    background: transparent;
+}
+
+#body {
+    height: 1fr;
+}
+
+/* ---------------------------------------------------------------- roster */
+Roster {
+    width: 39;
+    min-width: 30;
+    background: transparent;
+    border-right: solid #323236;
+    padding: 0 0 0 1;
+    scrollbar-size-vertical: 1;
+}
+
+Roster.-narrow {
+    width: 30;
+}
+
+Roster.-overlay {
+    background: #1c1c1e;
+}
+
+Roster .section-title {
+    color: #98989d;
+    text-style: bold;
+    margin-top: 1;
+}
+
+Roster .button-row {
+    height: auto;
+    width: 100%;
+    background: transparent;
+}
+
+/* Glass tab pills: idle #232326 → hover #2c2c2f → active #323236 */
+Roster Button {
+    min-width: 6;
+    margin: 0 1 0 0;
+    background: #232326;
+    color: #98989d;
+    border: none;
+    height: 1;
+    text-style: none;
+}
+
+Roster Button:hover {
+    background: #2c2c2f;
+    color: #e5e5ea;
+}
+
+Roster Button:focus {
+    background: #2c2c2f;
+    color: #e5e5ea;
+    text-style: none;
+}
+
+Roster Button.active,
+Roster Button.active:hover,
+Roster Button.active:focus {
+    background: #323236;
+    color: #f2f2f7;
+    text-style: bold;
+}
+
+Roster Button.preset.active { color: #c4a7e7; }
+
+Roster .thinker-row Button,
+Roster .preset {
+    width: 1fr;
+    margin: 0 1 0 0;
+}
+
+Roster .spec-tag {
+    color: #98989d;
+    text-style: italic;
+}
+
+WorkerCard {
+    height: auto;
+    background: transparent;
+    border: round #323236;
+    padding: 0 1;
+    margin-top: 0;
+}
+
+WorkerCard:hover { border: round #48484e; }
+WorkerCard:focus-within { border: round #48484e; }
+WorkerCard.enabled.agent-gemini { border: round #9ccfd8; }
+WorkerCard.enabled.agent-claude { border: round #c4a7e7; }
+WorkerCard.enabled.agent-codex { border: round #f6c177; }
+WorkerCard.enabled.agent-codex2 { border: round #ea9a97; }
+WorkerCard.thinker-role { border: round #3e8fb0; }
+
+WorkerCard .worker-row {
+    height: auto;
+    background: transparent;
+}
+
+/* Switch: #232326 glass track + AI-accent thumb (Textual 8 `.switch--slider`). */
+WorkerCard Switch {
+    height: 1;
+    border: none;
+    padding: 0;
+    margin: 0 1 0 0;
+    background: #232326;
+}
+
+WorkerCard Switch:focus {
+    border: none;
+    background: #2c2c2f;
+    background-tint: transparent;
+}
+
+WorkerCard Switch .switch--slider {
+    color: #8e8e93;
+    background: #232326;
+}
+
+WorkerCard Switch:hover .switch--slider { color: #98989d; }
+WorkerCard.agent-gemini Switch.-on .switch--slider { color: #9ccfd8; }
+WorkerCard.agent-claude Switch.-on .switch--slider { color: #c4a7e7; }
+WorkerCard.agent-codex Switch.-on .switch--slider { color: #f6c177; }
+WorkerCard.agent-codex2 Switch.-on .switch--slider { color: #ea9a97; }
+
+Roster Button.model-picker {
+    width: 1fr;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+
+/* Fits in full at the default roster width; tidy ellipsis (never mid-word clipping) when narrow. */
+WorkerCard .spec-tag {
+    width: 100%;
+    height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+WorkerCard Button.write-rw,
+Roster Button.write-rw { color: #eb6f92; }
+
+TopologyGraph {
+    height: auto;
+    max-height: 6;
+    background: transparent;
+    border-top: solid #323236;
+    padding: 0 1;
+    color: #f2f2f7;
+}
+
+Roster.-narrow TopologyGraph {
+    padding: 0;
+}
+
+/* ---------------------------------------------------------------- chat */
+#center {
+    width: 1fr;
+}
+
+ChatView {
+    height: 1fr;
+    padding: 0 1;
+    background: transparent;
+    scrollbar-size-vertical: 1;
+}
+
+MessageBubble {
+    height: auto;
+    margin: 1 0 0 0;
+    padding: 0 1;
+    background: transparent;
+    border-left: thick #323236;
+}
+
+/* The user's prompt is the one frosted card; answers stay on clear glass. */
+MessageBubble.role-user {
+    background: #1c1c1e;
+    border: round #323236;
+}
+MessageBubble.role-orchestrator { border-left: thick #3e8fb0; }
+MessageBubble.role-system { border-left: thick #98989d; color: #98989d; }
+MessageBubble.role-error { border-left: thick #eb6f92; color: #eb6f92; }
+MessageBubble.agent-gemini { border-left: thick #9ccfd8; }
+MessageBubble.agent-claude { border-left: thick #c4a7e7; }
+MessageBubble.agent-codex { border-left: thick #f6c177; }
+MessageBubble.agent-codex2 { border-left: thick #ea9a97; }
+
+MessageBubble .msg-header {
+    text-style: bold;
+    height: 1;
+    background: transparent;
+}
+
+MessageBubble.role-user .msg-header { color: #98989d; }
+MessageBubble.agent-gemini .msg-header { color: #9ccfd8; }
+MessageBubble.agent-claude .msg-header { color: #c4a7e7; }
+MessageBubble.agent-codex .msg-header { color: #f6c177; }
+MessageBubble.agent-codex2 .msg-header { color: #ea9a97; }
+MessageBubble.role-orchestrator .msg-header { color: #3e8fb0; }
+
+/* Live "⠋ Thinking… · 3.2s" indicator while a streaming answer has no text yet. */
+MessageBubble .msg-status {
+    height: auto;
+    color: #98989d;
+    text-style: italic;
+    background: transparent;
+}
+
+MessageBubble.agent-gemini .msg-status { color: #9ccfd8; }
+MessageBubble.agent-claude .msg-status { color: #c4a7e7; }
+MessageBubble.agent-codex .msg-status { color: #f6c177; }
+MessageBubble.agent-codex2 .msg-status { color: #ea9a97; }
+
+MessageBubble Markdown {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+}
+
+MessageBubble Collapsible, TaskCard {
+    background: transparent;
+    border-top: none;
+    padding: 0;
+    margin: 0;
+}
+
+CollapsibleTitle {
+    background: transparent;
+    color: #98989d;
+}
+
+CollapsibleTitle:hover,
+CollapsibleTitle:focus {
+    background: #2c2c2f;
+    color: #e5e5ea;
+}
+
+MessageBubble .thinking-body {
+    color: #98989d;
+    text-style: italic;
+}
+
+MessageBubble .tools-body {
+    color: #98989d;
+}
+
+TaskCard {
+    margin: 0 0 0 2;
+    border-left: tall #323236;
+}
+
+TaskCard.status-running { border-left: tall #f6c177; }
+TaskCard.status-done { border-left: tall #9ccfd8; }
+TaskCard.status-error { border-left: tall #eb6f92; }
+TaskCard.status-cancelled { border-left: tall #98989d; }
+
+TaskCard .task-output {
+    color: #f2f2f7;
+    padding: 0 1;
+}
+
+/* ---------------------------------------------------------------- composer */
+Composer {
+    height: auto;
+    background: transparent;
+    border-top: solid #323236;
+    padding: 0 1;
+}
+
+Composer .composer-actions {
+    background: transparent;
+}
+
+PromptArea {
+    height: auto;
+    min-height: 3;
+    max-height: 10;
+    background: #1c1c1e;
+    color: #f2f2f7;
+    border: round #323236;
+}
+
+PromptArea:focus {
+    border: round #c4a7e7;
+    background-tint: transparent;
+}
+
+PromptArea > .text-area--cursor-line { background: #232326; }
+PromptArea > .text-area--placeholder { color: #98989d; }
+
+Composer .hint {
+    color: #98989d;
+    height: 1;
+    background: transparent;
+}
+
+Composer #send {
+    background: #323236;
+    color: #f2f2f7;
+    text-style: bold;
+}
+
+Composer #send:hover { background: #48484e; }
+
+Composer #cancel {
+    background: #232326;
+    color: #eb6f92;
+    text-style: bold;
+}
+
+Composer #cancel:hover { background: #eb6f92; color: #1c1c1e; }
+
+Composer #send:disabled { color: #98989d; text-style: dim; }
+Composer #cancel:disabled { color: #eb6f92; text-style: dim; }
+
+/* ---------------------------------------------------------------- obsidian drawer */
+ObsidianPanel {
+    width: 46;
+    display: none;
+    background: #1c1c1e;
+    border-left: solid #323236;
+    padding: 0 1;
+    scrollbar-size-vertical: 1;
+}
+
+ObsidianPanel.open {
+    display: block;
+}
+
+ObsidianPanel .panel-title {
+    color: #3e8fb0;
+    text-style: bold;
+}
+
+ObsidianPanel .section-title {
+    color: #98989d;
+    text-style: bold;
+    margin-top: 1;
+}
+
+ObsidianPanel Input {
+    background: #232326;
+    color: #f2f2f7;
+    border: round #323236;
+    height: 3;
+}
+
+ObsidianPanel Input:focus {
+    border: round #3e8fb0;
+    background-tint: transparent;
+}
+
+ObsidianPanel .path-row {
+    height: auto;
+}
+
+ObsidianPanel .path-row Input {
+    width: 1fr;
+}
+
+ObsidianPanel Button {
+    min-width: 6;
+    background: #232326;
+    color: #98989d;
+    border: none;
+    height: 1;
+    margin: 0 1 0 0;
+}
+
+ObsidianPanel Button:hover,
+ObsidianPanel Button:focus {
+    background: #2c2c2f;
+    color: #e5e5ea;
+}
+
+ObsidianPanel #distill {
+    background: #323236;
+    color: #3e8fb0;
+    text-style: bold;
+}
+
+ObsidianPanel OptionList {
+    height: auto;
+    max-height: 10;
+    background: transparent;
+    border: round #323236;
+}
+
+ObsidianPanel OptionList:focus { border: round #48484e; }
+
+ObsidianPanel .vault-ok { color: #9ccfd8; }
+ObsidianPanel .vault-bad { color: #eb6f92; }
+
+ObsidianPanel .button-row {
+    height: auto;
+    margin-top: 1;
+}
+
+OptionList > .option-list--option-highlighted {
+    background: #323236;
+    color: #f2f2f7;
+    text-style: bold;
+}
+
+OptionList > .option-list--option-hover {
+    background: #2c2c2f;
+    color: #e5e5ea;
+}
+
+/* ---------------------------------------------------------------- modals */
+/* Translucent backdrop: dims what is behind while WezTerm's blur stays visible. */
+ModalScreen {
+    align: center middle;
+    background: #111218 60%;
+}
+
+.modal-box {
+    width: 80;
+    max-width: 95%;
+    height: auto;
+    max-height: 90%;
+    background: #1c1c1e;
+    color: #f2f2f7;
+    border: round #48484e;
+    padding: 1 2;
+}
+
+.modal-box .modal-title {
+    color: #c4a7e7;
+    text-style: bold;
+    margin-bottom: 1;
+}
+
+.modal-box Input {
+    background: #232326;
+    color: #f2f2f7;
+    border: round #323236;
+    margin-bottom: 1;
+}
+
+.modal-box Input:focus {
+    border: round #c4a7e7;
+    background-tint: transparent;
+}
+
+.modal-box .button-row {
+    height: auto;
+    align-horizontal: right;
+}
+
+.modal-box Button {
+    margin-left: 1;
+    background: #232326;
+    color: #e5e5ea;
+    border: round #323236;
+    text-style: none;
+}
+
+.modal-box Button:hover,
+.modal-box Button:focus {
+    background: #2c2c2f;
+    border: round #48484e;
+    color: #f2f2f7;
+}
+
+.modal-box Button.-primary {
+    background: #323236;
+    color: #f2f2f7;
+    text-style: bold;
+    border: round #48484e;
+}
+
+.modal-box OptionList {
+    height: auto;
+    max-height: 20;
+    background: transparent;
+}
+
+HelpModal Markdown {
+    height: auto;
+    max-height: 30;
+    background: transparent;
+}
+
+/* ---------------------------------------------------------------- footer (tmux status line) */
+Footer {
+    background: ansi_default;
+    color: #98989d;
+}
+
+Footer FooterKey {
+    background: transparent;
+    color: #98989d;
+}
+
+Footer FooterKey .footer-key--key {
+    color: #c4a7e7;
+    background: transparent;
+    text-style: bold;
+}
+
+Footer FooterKey .footer-key--description {
+    color: #98989d;
+    background: transparent;
+}
+
+Footer FooterKey:hover {
+    background: #2c2c2f;
+    color: #f2f2f7;
+}
+
+Footer FooterKey:hover .footer-key--description { color: #f2f2f7; }
+
+Footer FooterKey.-command-palette {
+    border-left: vkey #323236;
+}
+
+Footer FooterLabel {
+    color: #98989d;
+    background: transparent;
+}
+
+
+/* ---------------------------------------------------------------- Canva-style CanvasBoard */
+#left-tabs {
+    height: auto;
+    width: 100%;
+    margin: 0 0 1 0;
+}
+
+CanvasBoard {
+    height: 1fr;
+    width: 100%;
+    background: transparent;
+}
+
+.canvas-toolbar {
+    height: auto;
+    width: 100%;
+    margin: 0 0 1 0;
+}
+
+.canvas-run-btn {
+    background: #3e8fb0 !important;
+    color: #f2f2f7 !important;
+    text-style: bold;
+}
+
+.canvas-wires {
+    color: #98989d;
+    height: auto;
+    margin: 0 0 1 0;
+}
+
+.canvas-stage {
+    height: 1fr;
+    width: 100%;
+    min-height: 20;
+    background: #0d0e15;
+    border: round #26283a;
+    overflow: hidden;
+    layers: backdrop cards;
+}
+
+CanvasBackdrop {
+    layer: backdrop;
+    width: 100%;
+    height: 100%;
+    background: #0d0e15;
+}
+
+DraggableNoteCard {
+    layer: cards;
+    width: 26;
+    height: 5;
+    padding: 0 1;
+    background: #131522;
+    color: #f2f2f7;
+    border: round #484c70;
+}
+
+DraggableNoteCard:hover {
+    background: #1a1d30;
+    border: round #7a82c4;
+}
+
+DraggableNoteCard.selected {
+    background: #1b1f33;
+    border: round #9ccfd8;
+}
+
+DraggableNoteCard.linking {
+    background: #221d14;
+    border: heavy #f6c177;
+}
+
+DraggableNoteCard.agent-gemini { border: round #9ccfd8; }
+DraggableNoteCard.agent-claude { border: round #c4a7e7; }
+DraggableNoteCard.agent-codex { border: round #f6c177; }
+DraggableNoteCard.agent-codex2 { border: round #ea9a97; }
+DraggableNoteCard.linking { border: heavy #f6c177; }
+
+.canvas-toolbar Button {
+    min-width: 6;
+    margin: 0 1 0 0;
+    background: #232326;
+    color: #98989d;
+    border: none !important;
+    height: 1;
+    text-style: none;
+}
+
+.canvas-toolbar Button:hover,
+.canvas-toolbar Button:focus {
+    background: #2c2c2f;
+    color: #e5e5ea;
+}
+
+.canvas-hint {
+    color: #98989d;
+    height: 1;
+    margin-top: 1;
+}
+
+Roster.-fullscreen-canvas {
+    width: 1fr !important;
+    max-width: 100% !important;
+    border-right: none;
+    padding: 0 1;
+}

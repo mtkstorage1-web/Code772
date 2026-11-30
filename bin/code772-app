@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+APP_PATH="/Applications/Code772.app"
+DIST_APP="$ROOT_DIR/macos/dist/Code772.app"
+
+if [[ ! -d "$APP_PATH" && ! -d "$DIST_APP" ]]; then
+    "$ROOT_DIR/macos/build_app.sh"
+fi
+
+if [[ -d "$APP_PATH" ]]; then
+    open "$APP_PATH"
+else
+    open "$DIST_APP"
+fi
