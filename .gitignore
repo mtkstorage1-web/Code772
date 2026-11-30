@@ -8,3 +8,6 @@ dist/
 build/
 .build/
 .DS_Store
+node_modules/
+windows/src-tauri/target/
+windows/dist/

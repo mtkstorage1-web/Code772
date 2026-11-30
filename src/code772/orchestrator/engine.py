@@ -16,7 +16,7 @@ from typing import Any
 
 from code772.adapters import ClaudeAdapter, CodexAdapter, default_adapters
 from code772.adapters.base import AgentAdapter, AgentResult, collect
-from code772.config import Config
+from code772.config import Config, same_file_identity
 from code772.memory.retriever import ContextPack, Retriever, distill_handoff, history_tokens, parse_pins
 from code772.memory.vault import MemoryExistsError, Vault, VaultWriteError
 from code772.models import AgentId, ChatMessage, EventKind, Mode, RoleConfig, SessionState, StreamEvent, TaskStatus, WorkerTask
@@ -103,7 +103,11 @@ class FileLockManager:
             st = os.stat(path)
         except (OSError, ValueError):
             return keys
-        keys.add(f"inode:{st.st_dev}:{st.st_ino}")
+        if st.st_ino:
+            keys.add(f"inode:{st.st_dev}:{st.st_ino}")
+        else:
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                keys.add("path:" + cls.normalize(str(Path(path).resolve())))
         return keys
 
     @contextlib.asynccontextmanager
@@ -132,7 +136,7 @@ def same_file(a: Path, b: Path) -> bool:
     if os.path.normcase(str(a)) == os.path.normcase(str(b)):
         return True
     try:
-        return os.path.samefile(a, b)
+        return same_file_identity(a.stat(), b.stat())
     except (OSError, ValueError):
         return False
 

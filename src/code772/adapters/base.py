@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from code772.models import AgentId, EventKind, StreamEvent
+from code772.process import background_options, close_windows_pipes, create_subprocess
 
 STREAM_LIMIT = 16 * 1024 * 1024  # generous line limit for large NDJSON events
 STDERR_TAIL = 4000
@@ -42,12 +43,10 @@ def safe_prompt(prompt: str) -> str:
 
 
 class ProcessRunner:
-    """Runs a CLI in its own process group and yields stdout lines.
+    """Stream a CLI's stdout and bound pipe draining after the child exits.
 
-    Arguments are always passed as a list (never through a shell). The runner
-    owns the whole process group: once the group leader exits, stdout is only
-    drained for ``drain_grace`` seconds (a descendant holding the pipe open can
-    never stall a run), and :meth:`cleanup` reaps any surviving descendants.
+    POSIX cleanup reaps the process group. Windows cleanup terminates the
+    launched process and closes its local pipe handles.
     """
 
     def __init__(self, term_grace: float = 2.0, drain_grace: float = 1.0) -> None:
@@ -62,14 +61,14 @@ class ProcessRunner:
         self._exit_task: asyncio.Task[int] | None = None
 
     async def start(self, argv: Sequence[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
-        spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+        spawn = asyncio.create_task(create_subprocess(
             *argv,
             cwd=str(cwd) if cwd else None,
             env=env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
+            **background_options(new_session=True),
             limit=STREAM_LIMIT,
         ))
         try:
@@ -181,6 +180,8 @@ class ProcessRunner:
         return self.proc is not None and self.proc.returncode is None
 
     def group_alive(self) -> bool:
+        if os.name == "nt":
+            return self.running
         return self.proc is not None and _group_exists(self.proc.pid)
 
     async def cleanup(self) -> str | None:
@@ -189,12 +190,15 @@ class ProcessRunner:
             return None
         if self.running or self.group_alive():
             await self.terminate()
+        close_windows_pipes(self.proc)
         if self.group_alive():
+            if os.name == "nt":
+                return f"process {self.proc.pid} survived termination"
             return f"process group {self.proc.pid} survived SIGKILL"
         return None
 
     async def terminate(self) -> None:
-        """SIGTERM the whole process group, escalating to SIGKILL after a grace period."""
+        """Terminate the process or group and escalate after a grace period."""
         if self._termination_task is None or (self._termination_task.done() and self.group_alive()):
             self._termination_task = asyncio.create_task(self._terminate())
         await asyncio.shield(self._termination_task)
@@ -203,29 +207,40 @@ class ProcessRunner:
         proc = self.proc
         if proc is None:
             return
-        _signal_group(proc.pid, signal.SIGTERM)
+        self._signal(force=False)
         deadline = asyncio.get_running_loop().time() + self.term_grace
         try:
             await asyncio.wait_for(asyncio.shield(self._exit_waiter()), timeout=self.term_grace)
-            while _group_exists(proc.pid):
+            while self.group_alive():
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
                     raise TimeoutError
                 await asyncio.sleep(min(remaining, 0.05))
         except (TimeoutError, asyncio.TimeoutError):
-            _signal_group(proc.pid, signal.SIGKILL)
+            self._signal(force=True)
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(asyncio.shield(self._exit_waiter()), timeout=self.term_grace)
             kill_deadline = asyncio.get_running_loop().time() + self.term_grace
-            while _group_exists(proc.pid) and asyncio.get_running_loop().time() < kill_deadline:
+            while self.group_alive() and asyncio.get_running_loop().time() < kill_deadline:
                 await asyncio.sleep(0.05)
         except asyncio.CancelledError:
-            _signal_group(proc.pid, signal.SIGKILL)
+            self._signal(force=True)
             raise
         finally:
+            close_windows_pipes(proc)
             if self._stderr_task is not None and not self._stderr_task.done():
                 self._stderr_task.cancel()
         self.returncode = proc.returncode
+
+    def _signal(self, *, force: bool) -> None:
+        proc = self.proc
+        assert proc is not None
+        if os.name == "nt":
+            if self.running:
+                with contextlib.suppress(ProcessLookupError):
+                    (proc.kill if force else proc.terminate)()
+        else:
+            _signal_group(proc.pid, signal.SIGKILL if force else signal.SIGTERM)
 
 
 async def terminate_fully(runner: ProcessRunner) -> None:
@@ -522,6 +537,9 @@ def resolve_binary(name: str) -> str | None:
     found = shutil.which(name)
     if found:
         return found
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        return shutil.which(name, path=str(Path(appdata) / "npm")) if appdata else None
     for extra in ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.npm-global/bin", "~/.bun/bin"):
         candidate = Path(extra).expanduser() / name
         if candidate.is_file() and os.access(candidate, os.X_OK):

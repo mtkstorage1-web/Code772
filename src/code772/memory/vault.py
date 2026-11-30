@@ -15,7 +15,7 @@ import secrets
 import stat as _stat
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import yaml
@@ -74,8 +74,12 @@ class MemoryExistsError(FileExistsError):
 
 
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-_READ_FLAGS = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+_READ_FLAGS = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 _FILE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+def _is_reparse_point(st: os.stat_result) -> bool:
+    return bool(getattr(st, "st_file_attributes", 0) & _stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def path_kind(path: Path) -> str:
@@ -290,6 +294,8 @@ class Vault:
                         if target.is_relative_to(root) and path_kind(target) == "file":
                             yield Path(entry.path)
                         continue
+                    if os.name == "nt" and _is_reparse_point(os.lstat(entry.path)):
+                        continue
                     if entry.is_dir(follow_symlinks=False):
                         stack.append(Path(entry.path))
                     elif entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(".md"):
@@ -300,12 +306,9 @@ class Vault:
     def read_text(self, path: Path) -> str | None:
         """Read a note (``None`` when unreadable or outside the vault).
 
-        Reads use the same descriptor discipline as writes: every directory is
-        opened relative to its already-open parent with ``O_NOFOLLOW`` and the
-        file itself with ``O_NOFOLLOW``, so swapping any component for a symlink
-        between validation and open can never read content outside the vault.
-        In-vault note symlinks are followed lexically (bounded hops), each hop
-        re-traversed the same way.
+        POSIX reads walk directory handles using ``O_NOFOLLOW``. Windows reads
+        validate containment and inspect reparse points around the path-based
+        open. In-vault file symlinks are followed with a bounded hop count.
         """
         try:
             fd = self._open_note(Path(path))
@@ -351,6 +354,8 @@ class Vault:
     def _open_note(self, target: Path, *, hops: int = 8) -> int:
         """Open a note read-only through O_NOFOLLOW directory handles; returns a file descriptor."""
         parts = self._vault_parts(target)
+        if os.name == "nt":
+            return self._open_windows_note(parts, hops)
         for _ in range(hops + 1):
             dir_fd = self._open_dirs(parts[:-1], create=False)
             try:
@@ -374,6 +379,111 @@ class Vault:
                 raise
             return fd
         raise VaultWriteError(f"too many symlink hops: {target}")
+
+    @staticmethod
+    def _windows_path(root: Path, parts: list[str]) -> Path:
+        for part in parts:
+            if (part.rstrip(" .") != part or PureWindowsPath(part).is_reserved()
+                    or any(char in '<>:"|?*' or ord(char) < 32 for char in part)):
+                raise VaultWriteError(f"invalid Windows vault path component: {part!r}")
+        target = root.joinpath(*parts)
+        if not target.is_relative_to(root):
+            raise VaultWriteError(f"refusing to access outside the vault: {target}")
+        return target
+
+    def _windows_dirs(
+        self, root: Path, parts: list[str], *, create: bool = False, created: list[Path] | None = None,
+    ) -> Path:
+        target = self._windows_path(root, parts)
+        if path_kind(root) != "dir":
+            raise FileNotFoundError(f"vault not found: {self.path}")
+        if root.resolve(strict=True) != root:
+            raise VaultWriteError(f"vault root changed: {root}")
+        current = root
+        for part in parts:
+            current /= part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                if not create:
+                    raise
+                if not current.parent.resolve(strict=True).is_relative_to(root):
+                    raise VaultWriteError(f"folder escaped the vault: {current.parent}")
+                try:
+                    current.mkdir()
+                except FileExistsError:
+                    pass
+                else:
+                    if created is not None:
+                        created.append(self.path / current.relative_to(root))
+                info = current.lstat()
+            if current.is_symlink() or _is_reparse_point(info) or not _stat.S_ISDIR(info.st_mode):
+                raise VaultWriteError(f"refusing to access a symlink, reparse point or non-folder: {current}")
+        if not target.resolve(strict=True).is_relative_to(root):
+            raise VaultWriteError(f"folder escaped the vault: {target}")
+        return target
+
+    def _open_windows_note(self, parts: list[str], hops: int) -> int:
+        root = self.root
+        for _ in range(hops + 1):
+            target = self._windows_path(root, parts)
+            self._windows_dirs(root, parts[:-1])
+            info = target.lstat()
+            if target.is_symlink():
+                link = target.readlink()
+                parts = self._vault_parts(target.parent / link)
+                continue
+            if (_is_reparse_point(info) or not _stat.S_ISREG(info.st_mode)
+                    or not target.resolve(strict=True).is_relative_to(root)):
+                raise VaultWriteError(f"refusing to read unsafe note: {target}")
+            fd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            try:
+                opened = os.fstat(fd)
+                if (not _stat.S_ISREG(opened.st_mode)
+                        or (opened.st_ino and info.st_ino and not os.path.samestat(opened, info))
+                        or target.is_symlink() or not target.resolve(strict=True).is_relative_to(root)):
+                    raise VaultWriteError(f"note changed while opening: {target}")
+                self._windows_dirs(root, parts[:-1])
+            except BaseException:
+                os.close(fd)
+                raise
+            return fd
+        raise VaultWriteError(f"too many symlink hops: {root.joinpath(*parts)}")
+
+    def _write_windows_note(self, parts: list[str], content: str, overwrite: bool) -> None:
+        root = self.root
+        target = self._windows_path(root, parts)
+        parent = self._windows_dirs(root, parts[:-1], create=True)
+        try:
+            existing = target.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if _stat.S_ISDIR(existing.st_mode):
+                raise VaultWriteError(f"refusing to replace a folder: {target}")
+            if not overwrite:
+                raise MemoryExistsError(f"memory note already exists: {self.rel(target)}")
+        temp = parent / f".code772-{secrets.token_hex(6)}.tmp"
+        handle = temp.open("x", encoding="utf-8", newline="\n")
+        try:
+            with handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            self._windows_dirs(root, parts[:-1])
+            if overwrite:
+                # Replaces a file symlink in place without following its target.
+                os.replace(temp, target)
+            else:
+                # Windows rename is atomic and fails if the destination exists.
+                try:
+                    os.rename(temp, target)
+                except FileExistsError as exc:
+                    raise MemoryExistsError(f"memory note already exists: {self.rel(target)}") from exc
+        finally:
+            with contextlib.suppress(OSError):
+                self._windows_dirs(root, parts[:-1])
+                temp.unlink()
 
     # ---------------------------------------------------------------- writes (_ai-memory only)
     def _open_root(self) -> int:
@@ -419,6 +529,15 @@ class Vault:
 
     def exists_in_memory(self, target: Path) -> bool:
         parts = self._memory_parts(target)
+        if os.name == "nt":
+            try:
+                root = self.root
+                target = self._windows_path(root, parts)
+                self._windows_dirs(root, parts[:-1])
+                target.lstat()
+                return True
+            except (FileNotFoundError, VaultWriteError):
+                return False
         try:
             fd = self._open_dirs(parts[:-1], create=False)
         except (FileNotFoundError, VaultWriteError):
@@ -434,13 +553,16 @@ class Vault:
     def safe_write(self, target: Path, content: str, *, overwrite: bool = True) -> Path:
         """Atomically write ``content`` to a file inside ``_ai-memory/``.
 
-        Uses directory file descriptors with ``O_NOFOLLOW`` for every path
-        component and an ``O_EXCL`` temp file, then ``rename`` within the same
-        validated directory handle. Fails closed on any boundary error.
+        POSIX uses anchored directory descriptors. Windows validates the path
+        and checks directory components for reparse points. Both publish from
+        an exclusively created temporary file in the validated directory.
         """
         parts = self._memory_parts(target)
         name = parts[-1]
         final = self.path.joinpath(*parts)
+        if os.name == "nt":
+            self._write_windows_note(parts, content, overwrite)
+            return final
         fd = self._open_dirs(parts[:-1], create=True)
         try:
             try:
@@ -481,7 +603,10 @@ class Vault:
         created: list[Path] = []
         for folder in ["", *FOLDERS.values()]:
             parts = [AI_MEMORY, folder] if folder else [AI_MEMORY]
-            os.close(self._open_dirs(parts, create=True, created=created))
+            if os.name == "nt":
+                self._windows_dirs(self.root, parts, create=True, created=created)
+            else:
+                os.close(self._open_dirs(parts, create=True, created=created))
         if not self.exists_in_memory(self.index_note):
             self.update_index()
             created.append(self.index_note)

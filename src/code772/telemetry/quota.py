@@ -8,9 +8,12 @@ import json
 import os
 import signal
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from code772.process import background_options, close_windows_pipes, create_subprocess
 
 PROVIDERS = (("claude", "Opus"), ("codex", "Codex"), ("codex2", "Codex2"), ("codex3", "Codex3"), ("agy", "Neon"))
 
@@ -45,10 +48,12 @@ def parse_stats(text: str) -> QuotaInfo:
 def read_cached_quota(
     claude_cache: Path | str = "~/.claude/statusline-cache.json",
     codex_cache: Path | str = "~/.cache/agent-widget/codex.json",
-    agy_cache: Path | str = "/tmp/agent-widget-agy.json",
+    agy_cache: Path | str | None = None,
     codex2_cache: Path | str = "~/.cache/agent-widget/codex2.json",
 ) -> QuotaInfo:
     """Read the five-hour percentages without refreshing any provider's cache."""
+    if agy_cache is None:
+        agy_cache = Path(tempfile.gettempdir() if os.name == "nt" else "/tmp") / "agent-widget-agy.json"
     providers = {}
     for name, path, keys in (
         ("claude", claude_cache, ("rate_limits", "five_hour", "used_percentage")),
@@ -80,12 +85,12 @@ async def read_quota(
     if script is None or not Path(script).is_file():
         return None
     try:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_subprocess(
             python or sys.executable, str(script),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
-            start_new_session=True,
+            **background_options(new_session=True),
         )
     except OSError as exc:
         return QuotaInfo(error=str(exc))
@@ -96,7 +101,8 @@ async def read_quota(
         if isinstance(exc, asyncio.CancelledError):
             raise
         return QuotaInfo(error="timeout")
-    _signal_group(proc.pid, signal.SIGKILL)  # reap any lingering descendants
+    if os.name != "nt":
+        _signal_group(proc.pid, signal.SIGKILL)  # reap any lingering descendants
     return parse_stats(out.decode("utf-8", errors="replace"))
 
 
@@ -111,7 +117,13 @@ def _signal_group(pid: int, sig: signal.Signals) -> None:
 
 
 async def _kill_group(proc: asyncio.subprocess.Process, grace: float) -> None:
-    _signal_group(proc.pid, signal.SIGKILL)
+    if os.name == "nt":
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+        close_windows_pipes(proc)
+    else:
+        _signal_group(proc.pid, signal.SIGKILL)
     # Killing the group closes every inherited pipe; waiting is still bounded.
     with contextlib.suppress(Exception):
         await asyncio.wait_for(proc.wait(), timeout=grace)

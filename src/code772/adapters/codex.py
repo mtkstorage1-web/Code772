@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tomllib
 from collections.abc import Sequence
 from pathlib import Path
@@ -161,7 +162,7 @@ class CodexAdapter(AgentAdapter):
         env = self._env()
         codex_home = Path((os.environ if env is None else env).get("CODEX_HOME") or "~/.codex").expanduser()
         root = cwd.resolve()
-        bootstrap = _configured_mcp_servers(Path("/etc/codex/config.toml"))
+        bootstrap = {} if os.name == "nt" else _configured_mcp_servers(Path("/etc/codex/config.toml"))
         bootstrap.update(_configured_mcp_servers(root / codex_home / "config.toml"))
         project = {}
         for directory in (*reversed(root.parents), root):
@@ -178,7 +179,7 @@ class CodexAdapter(AgentAdapter):
                 # transport at that stage.
                 server = project[name]
                 transport = (',url="http://127.0.0.1"' if isinstance(server, dict) and "url" in server
-                             else ',command="/usr/bin/false"')
+                             else ',command=' + json.dumps(sys.executable if os.name == 'nt' else '/usr/bin/false'))
             entries.append(f'{json.dumps(name, ensure_ascii=False)}={{enabled=false{transport}}}')
         options = ["--disable", "plugins"]
         if entries:

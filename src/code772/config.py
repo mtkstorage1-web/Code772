@@ -18,11 +18,20 @@ QUOTA_SCRIPT = Path("~/agent-widget/stats.py").expanduser()
 
 
 def config_dir() -> Path:
-    return Path(os.environ.get("CODE772_CONFIG_DIR", "~/.config/code772")).expanduser()
+    default = Path("~/.config/code772")
+    if os.name == "nt" and (appdata := os.environ.get("APPDATA")):
+        default = Path(appdata) / "code772"
+    return Path(os.environ.get("CODE772_CONFIG_DIR", default)).expanduser()
 
 
 def data_dir() -> Path:
-    return Path(os.environ.get("CODE772_DATA_DIR", "~/.local/share/code772")).expanduser()
+    return Path(os.environ.get("CODE772_DATA_DIR", _default_data_dir())).expanduser()
+
+
+def _default_data_dir() -> Path:
+    if os.name == "nt":
+        return Path(os.environ.get("LOCALAPPDATA") or "~/AppData/Local").expanduser() / "code772"
+    return Path(DEFAULT_DATA_DIR).expanduser()
 
 
 def config_path() -> Path:
@@ -62,11 +71,15 @@ def path_inside(path: Path | str, root: Path | str) -> bool:
         if not root_resolved.exists():
             return False
         for ancestor in (Path(path).expanduser().resolve(), *Path(path).expanduser().resolve().parents):
-            if ancestor.exists() and os.path.samefile(ancestor, root_resolved):
+            if ancestor.exists() and same_file_identity(ancestor.stat(), root_resolved.stat()):
                 return True
     except (OSError, RuntimeError, ValueError):
         return False
     return False
+
+
+def same_file_identity(a: os.stat_result, b: os.stat_result) -> bool:
+    return bool(a.st_ino and b.st_ino and os.path.samestat(a, b))
 
 
 def ensure_outside_vault(target: Path | str, vault: Path | str | None, what: str) -> Path:
@@ -89,13 +102,17 @@ DEFAULT_DATA_DIR = "~/.local/share/code772"
 def fallback_data_dir(vault: Path | str | None) -> Path:
     """A data directory guaranteed to lie outside ``vault``.
 
-    Tries ``CODE772_DATA_DIR`` (when set), the default ``~/.local/share/code772``
+    Tries ``CODE772_DATA_DIR`` (when set), the platform default
     and finally a per-user temp directory, returning the first candidate that is
     canonically outside the vault. Never returns a location the guard rejects;
     raises :class:`StorageLocationError` only when every candidate is inside it.
     """
-    candidates = [data_dir(), Path(DEFAULT_DATA_DIR).expanduser(),
-                  Path(tempfile.gettempdir()) / f"code772-{os.getuid()}"]
+    if os.name == "nt":
+        # The Windows temp directory is normally already per-user.
+        temp_name = "code772"
+    else:
+        temp_name = f"code772-{os.getuid()}"
+    candidates = [data_dir(), _default_data_dir(), Path(tempfile.gettempdir()) / temp_name]
     for candidate in dict.fromkeys(candidates):
         try:
             return ensure_outside_vault(candidate, vault, "data directory")
@@ -111,6 +128,12 @@ def detect_vault(obsidian_json: Path | None = None, fallback: Path = FALLBACK_VA
     falls back to ``fallback``. Never raises.
     """
     source = obsidian_json or OBSIDIAN_JSON
+    if os.name == "nt":
+        if obsidian_json is None:
+            roaming = Path(os.environ.get("APPDATA") or "~/AppData/Roaming").expanduser()
+            source = roaming / "obsidian" / "obsidian.json"
+        if fallback == FALLBACK_VAULT:
+            fallback = Path.home() / "Documents" / "Obsidian"
     try:
         data = json.loads(source.read_text(encoding="utf-8"))
     except (OSError, ValueError):

@@ -295,5 +295,6 @@ class AgyAdapter(AgentAdapter):
         env = super()._env()
         if env is None:
             env = dict(os.environ)
-        env.setdefault("BROWSER", "/usr/bin/false")
+        if os.name != "nt":
+            env.setdefault("BROWSER", "/usr/bin/false")
         return env

@@ -21,11 +21,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from code772.config import Config, fallback_data_dir, load_config  # noqa: E402
-from code772.memory import Vault  # noqa: E402
+from code772.config import Config, data_dir, fallback_data_dir, load_config  # noqa: E402
+from code772.memory import Indexer, Retriever, Vault  # noqa: E402
 from code772.models import AgentId, EventKind, Mode, SessionState, TaskStatus, WorkerTask, models_for  # noqa: E402
 from code772.orchestrator import Engine, EngineEvent, EngineEventKind  # noqa: E402
 from code772.orchestrator.sessions import SessionStore  # noqa: E402
+from code772.process import background_options, create_subprocess, utf8_env  # noqa: E402
 
 
 def default_emit(payload: dict[str, Any]) -> None:
@@ -164,6 +165,7 @@ def catalog_payload(
         "thinker": cfg.thinker.value,
         "thinker_write": cfg.thinker_write,
         "mode": str(cfg.mode),
+        "obsidian_enabled": cfg.obsidian_enabled,
         "session_id": session.id,
         "agents": agents,
         "sessions": sessions_payload(store),
@@ -206,6 +208,16 @@ class BridgeController:
         # session is unsaved or still running in the background reuses the live object.
         self.open_sessions: dict[str, SessionState] = {}
         self.engine = engine or Engine(self.cfg, store=self.store, on_event=self.on_event)
+
+    @staticmethod
+    def _memory_index(cfg: Config) -> tuple[Vault, Indexer]:
+        path = cfg.resolved_vault()
+        if not path.is_dir():
+            raise ValueError(f"Obsidian vault directory not found: {path}")
+        vault = Vault(path)
+        index = Indexer(cfg.index_path, vault)
+        index.refresh()
+        return vault, index
 
     def emit(self, payload: dict[str, Any]) -> None:
         sid = _CURRENT_SESSION_ID.get()
@@ -595,6 +607,14 @@ class BridgeController:
         turn_cfg = copy.deepcopy(self.cfg)
         turn_engine = Engine(turn_cfg, store=self.store, on_event=self.on_event)
         try:
+            if turn_cfg.obsidian_enabled:
+                try:
+                    vault, index = await asyncio.to_thread(self._memory_index, turn_cfg)
+                except Exception as exc:
+                    self._emit_for(sid, {"type": "status", "text": f"Obsidian memory unavailable: {exc}"})
+                else:
+                    turn_engine.vault = vault
+                    turn_engine.retriever = Retriever(index, vault)
             await turn_engine.run_turn(session, prompt, ())
         except asyncio.CancelledError:
             self._emit_for(sid, {"type": "status", "text": "Turn cancelled."})
@@ -610,25 +630,27 @@ class BridgeController:
             self._emit_for(sid, {"type": "turn_done"})
 
     async def _install_plugin(self, plugin_id: str, url: str, name: str) -> None:
-        """Clone a GitHub repo into ~/.local/share/code772/plugins/<name> and run basic setup."""
+        """Clone a GitHub repo into the app data directory and run basic setup."""
         import re
         slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", name or url.rstrip("/").split("/")[-1].removesuffix(".git")).strip("-") or "plugin"
-        plugins_dir = Path("~/.local/share/code772/plugins").expanduser()
+        plugins_dir = data_dir() / "plugins"
         plugins_dir.mkdir(parents=True, exist_ok=True)
         dest = plugins_dir / slug
         try:
             if dest.exists() and (dest / ".git").exists():
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess(
                     "git", "-C", str(dest), "pull", "--ff-only",
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    **background_options(),
                 )
             else:
                 if dest.exists():
                     import shutil
                     shutil.rmtree(dest, ignore_errors=True)
-                proc = await asyncio.create_subprocess_exec(
+                proc = await create_subprocess(
                     "git", "clone", "--depth", "1", url, str(dest),
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    **background_options(),
                 )
             _, err = await proc.communicate()
             if proc.returncode != 0:
@@ -642,12 +664,13 @@ class BridgeController:
                 skills_dir.mkdir(parents=True, exist_ok=True)
                 link = skills_dir / slug
                 if not link.exists():
-                    link.symlink_to(dest)
+                    link.symlink_to(dest, target_is_directory=True)
                 notes.append("linked as skill")
             elif (dest / "package.json").is_file():
-                p2 = await asyncio.create_subprocess_exec(
+                p2 = await create_subprocess(
                     "npm", "install", "--no-audit", "--no-fund",
                     cwd=str(dest), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    **background_options(),
                 )
                 await p2.communicate()
                 notes.append("npm installed" if p2.returncode == 0 else "cloned (npm install skipped)")
@@ -687,11 +710,17 @@ class BridgeController:
             if not raw_target:
                 target = Path.home()
             else:
-                try:
-                    parts = shlex.split(raw_target)
-                    arg = parts[0] if parts else "~"
-                except ValueError:
-                    arg = raw_target
+                if os.name == "nt":
+                    # cmd accepts literal backslashes and spaces in the cd path.
+                    if raw_target.lower().startswith("/d "):
+                        raw_target = raw_target[3:].lstrip()
+                    arg = raw_target.removeprefix('"').removesuffix('"')
+                else:
+                    try:
+                        parts = shlex.split(raw_target)
+                        arg = parts[0] if parts else "~"
+                    except ValueError:
+                        arg = raw_target
                 p = Path(arg).expanduser()
                 target = (p if p.is_absolute() else (self.cfg.cwd / p)).resolve()
             if target.is_dir():
@@ -717,14 +746,15 @@ class BridgeController:
 
         try:
             proc = await asyncio.create_subprocess_shell(
-                stripped,
+                f"chcp 65001 >nul & {stripped}" if os.name == "nt" else stripped,
                 cwd=str(self.cfg.cwd),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                env=os.environ.copy(),
+                env=utf8_env(os.environ.copy()),
+                **background_options(),
             )
             stdout, _ = await proc.communicate()
-            text = stdout.decode("utf-8", errors="replace").rstrip("\n")
+            text = stdout.decode("utf-8", errors="replace").rstrip("\r\n")
             self.emit({
                 "type": "shell_output",
                 "command": stripped,
@@ -1067,6 +1097,30 @@ class BridgeController:
             name = str(msg.get("name", "")).strip()
             if pid and url:
                 asyncio.create_task(self._install_plugin(pid, url, name))
+        elif cmd == "set_obsidian":
+            enabled = msg.get("enabled")
+            if not isinstance(enabled, bool):
+                raise ValueError("set_obsidian requires an enabled boolean.")
+            self.cfg.toggle_obsidian(enabled)
+            _save_config_quiet(self.cfg)
+            self.emit_config()
+        elif cmd == "search_vault":
+            query = str(msg.get("query", "")).strip()
+            event = {"type": "vault_results", "query": query, "results": []}
+            try:
+                if not self.cfg.obsidian_enabled:
+                    raise ValueError("Enable Obsidian memory before searching.")
+                if query:
+                    _, index = await asyncio.to_thread(self._memory_index, self.cfg)
+                    hits = await asyncio.to_thread(index.search, query, 12)
+                    event["results"] = [
+                        {"path": hit.path, "title": hit.title, "heading": hit.heading,
+                         "preview": (hit.summary or hit.body)[:320]}
+                        for hit in hits
+                    ]
+            except Exception as exc:
+                event["error"] = str(exc)
+            self.emit(event)
         elif cmd == "list_sessions":
             self.emit({"type": "sessions_list", "sessions": sessions_payload(self.store)})
         elif cmd == "load_session":
@@ -1108,20 +1162,33 @@ class BridgeController:
 
 
 async def main() -> None:
+    reader = None
+    if os.name == "nt":
+        for stream in (sys.stdin, sys.stdout):
+            if callable(reconfigure := getattr(stream, "reconfigure", None)):
+                reconfigure(encoding="utf-8")
     controller = BridgeController()
     controller.emit_ready()
 
-    loop = asyncio.get_running_loop()
-    reader = asyncio.StreamReader()
-    protocol = asyncio.StreamReaderProtocol(reader)
-    await loop.connect_read_pipe(lambda: protocol, sys.stdin)
+    if os.name != "nt":
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader()
+        protocol = asyncio.StreamReaderProtocol(reader)
+        await loop.connect_read_pipe(lambda: protocol, sys.stdin)
 
     try:
         while True:
-            raw = await reader.readline()
-            if not raw:
-                break
-            line = raw.decode("utf-8", errors="ignore").strip()
+            if reader is None:
+                # Proactor loops cannot connect to the inherited stdin pipe.
+                line = await asyncio.to_thread(sys.stdin.readline)
+                if not line:
+                    break
+            else:
+                raw = await reader.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="ignore")
+            line = line.strip()
             if not line:
                 continue
             try:

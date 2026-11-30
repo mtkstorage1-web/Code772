@@ -17,6 +17,7 @@ from code772.adapters.agy import agy_mcp_warning, detect_blocking_agy_mcps
 from code772.config import QUOTA_SCRIPT, Config, load_config
 from code772.memory import Vault
 from code772.models import AgentId, Mode
+from code772.process import command_line, utf8_env
 
 WEZTERM_LOCATIONS = (
     Path("~/WezTerm-macos-20261121-002403-ee6f3044/WezTerm.app/Contents/MacOS/wezterm").expanduser(),
@@ -42,6 +43,8 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def find_wezterm() -> str | None:
+    if os.name == "nt":
+        return shutil.which("wezterm")
     return shutil.which("wezterm") or next(
         (str(path) for path in WEZTERM_LOCATIONS if path.is_file() and os.access(path, os.X_OK)),
         None,
@@ -60,6 +63,8 @@ def _launch_wezterm(config: Config, model_id: str | None = None) -> int:
     ]
     if model_id is not None:
         argv += ["--model", model_id]
+    if os.name == "nt":
+        return subprocess.run(command_line(argv), check=False, env=utf8_env()).returncode
     return subprocess.run(argv, check=False).returncode
 
 
